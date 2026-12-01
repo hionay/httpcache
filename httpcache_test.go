@@ -2034,3 +2034,126 @@ func TestClientTimeout(t *testing.T) {
 		t.Error("client.Do took 2+ seconds, want < 2 seconds")
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func textResponse(status int, header http.Header, body string) *http.Response {
+	return &http.Response{
+		Status:     http.StatusText(status),
+		StatusCode: status,
+		Header:     header,
+		Body:       io.NopCloser(bytes.NewBufferString(body)),
+	}
+}
+
+// A cached variant that doesn't match the request's Vary headers must never be
+// returned, even through stale-if-error.
+func TestStaleIfErrorDoesNotServeOtherVariant(t *testing.T) {
+	resetTest()
+	fail := false
+	tp := NewMemoryCacheTransport()
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if fail {
+			return nil, errors.New("some error")
+		}
+		return textResponse(http.StatusOK, http.Header{
+			"Date":          {time.Now().Format(time.RFC1123)},
+			"Cache-Control": {"no-cache, stale-if-error"},
+			"Vary":          {"Accept"},
+		}, "json body"), nil
+	})
+
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r.Header.Set("Accept", "application/json")
+	resp, err := tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	fail = true
+	r.Header.Set("Accept", "text/plain")
+	resp, err = tp.RoundTrip(r)
+	if err == nil {
+		t.Fatalf("got cached response for another variant, want transport error (X-Stale=%q)", resp.Header.Get(XStale))
+	}
+}
+
+// A 304 answering the caller's own conditional request must not be stored and
+// later served to an unconditional request.
+func TestDontStoreNotModified(t *testing.T) {
+	resetTest()
+	tp := NewMemoryCacheTransport()
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		h := http.Header{"Cache-Control": {"max-age=3600"}, "Etag": {`"a"`}}
+		if req.Header.Get("If-None-Match") == `"a"` {
+			return textResponse(http.StatusNotModified, h, ""), nil
+		}
+		return textResponse(http.StatusOK, h, "body"), nil
+	})
+
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r.Header.Set("If-None-Match", `"a"`)
+	resp, err := tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("got %d, want 304 passed through", resp.StatusCode)
+	}
+
+	r, _ = http.NewRequest("GET", "http://somewhere.com/", nil)
+	resp, err = tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unconditional request got %d, want 200", resp.StatusCode)
+	}
+}
+
+// An unsafe request invalidates the stored GET and HEAD responses for its
+// target URI (RFC 9111 section 4.4).
+func TestUnsafeMethodInvalidates(t *testing.T) {
+	resetTest()
+	calls := 0
+	tp := NewMemoryCacheTransport()
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return textResponse(http.StatusOK, http.Header{
+			"Date":          {time.Now().Format(time.RFC1123)},
+			"Cache-Control": {"max-age=3600"},
+		}, "body"), nil
+	})
+	do := func(method string) {
+		t.Helper()
+		r, _ := http.NewRequest(method, "http://somewhere.com/", nil)
+		resp, err := tp.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+
+	do("GET")
+	do("HEAD")
+	calls = 0
+	do("GET")
+	do("HEAD")
+	if calls != 0 {
+		t.Fatalf("got %d network calls before POST, want 0 (both cached)", calls)
+	}
+	do("POST")
+	calls = 0
+	do("GET")
+	do("HEAD")
+	if calls != 2 {
+		t.Fatalf("got %d network calls after POST, want 2 (GET and HEAD invalidated)", calls)
+	}
+}

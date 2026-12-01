@@ -153,8 +153,16 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	if cacheable {
 		cachedResp, err = CachedResponse(t.Cache, req)
 	} else {
-		// Need to invalidate an existing value
-		t.Cache.Delete(cacheKey)
+		// Invalidate stored responses for the target URI (RFC 9111 section
+		// 4.4); only GET and HEAD responses are ever stored.
+		t.Cache.Delete(req.URL.String())
+		t.Cache.Delete(http.MethodHead + " " + req.URL.String())
+	}
+	// A cached entry for another variant, or a cached server error, must never
+	// be served, not even via revalidation or stale-if-error.
+	if cachedResp != nil && err == nil && (!varyMatches(cachedResp, req) || cachedResp.StatusCode >= http.StatusInternalServerError) {
+		_ = drainBody(cachedResp.Body)
+		cachedResp = nil
 	}
 
 	transport := t.Transport
@@ -167,45 +175,34 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			cachedResp.Header.Set(XFromCache, "1")
 		}
 
-		// Can only use cached value if the new request doesn't Vary significantly
-		usable := varyMatches(cachedResp, req) && cachedResp.StatusCode < http.StatusInternalServerError
-		if usable {
-			freshness := getFreshness(cachedResp.Header, req.Header)
-			if freshness == fresh {
-				return cachedResp, nil
-			}
+		freshness := getFreshness(cachedResp.Header, req.Header)
+		if freshness == fresh {
+			return cachedResp, nil
+		}
 
-			if freshness == stale {
-				var req2 *http.Request
-				// Add validators if caller hasn't already done so
-				etag := cachedResp.Header.Get("etag")
-				if etag != "" && req.Header.Get("etag") == "" {
-					req2 = cloneRequest(req)
-					req2.Header.Set("if-none-match", etag)
-				}
-				lastModified := cachedResp.Header.Get("last-modified")
-				if lastModified != "" && req.Header.Get("last-modified") == "" {
-					if req2 == nil {
-						req2 = cloneRequest(req)
-					}
-					req2.Header.Set("if-modified-since", lastModified)
-				}
-				if req2 != nil {
-					req = req2
-				}
+		if freshness == stale {
+			// Validate the cached copy. Its validators replace any the caller
+			// set, because a 304 is answered with the cached body.
+			var req2 *http.Request
+			if etag := cachedResp.Header.Get("etag"); etag != "" {
+				req2 = cloneRequest(req)
+				req2.Header.Set("if-none-match", etag)
 			}
-		} else {
-			// Cached response won't be used so close its body.
-			_ = drainBody(cachedResp.Body)
+			if lastModified := cachedResp.Header.Get("last-modified"); lastModified != "" {
+				if req2 == nil {
+					req2 = cloneRequest(req)
+				}
+				req2.Header.Set("if-modified-since", lastModified)
+			}
+			if req2 != nil {
+				req = req2
+			}
 		}
 
 		if _, ok := reqCacheControl["only-if-cached"]; ok {
 			// The cached entry can't be used as-is and only-if-cached forbids
 			// contacting the network (RFC 9111 section 5.2.1.7).
-			if usable {
-				// not drained yet: we got here via the stale/transparent path
-				_ = drainBody(cachedResp.Body)
-			}
+			_ = drainBody(cachedResp.Body)
 			return newGatewayTimeoutResponse(req), nil
 		}
 
@@ -253,7 +250,9 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		}
 	}
 
-	if cacheable && canStore(reqCacheControl, parseCacheControl(resp.Header)) {
+	// A 304 that reaches here answers the caller's own conditional request;
+	// it isn't a full response and must not be stored.
+	if cacheable && resp.StatusCode != http.StatusNotModified && canStore(reqCacheControl, parseCacheControl(resp.Header)) {
 		for _, varyKey := range headerAllCommaSepValues(resp.Header, "vary") {
 			varyKey = http.CanonicalHeaderKey(varyKey)
 			fakeHeader := "X-Varied-" + varyKey
