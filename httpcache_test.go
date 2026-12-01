@@ -2271,3 +2271,88 @@ func TestRevalidationDropsCallerValidators(t *testing.T) {
 		t.Fatalf("got %d (X-Revalidated=%q), want a fresh 200 from the origin", resp.StatusCode, resp.Header.Get(XRevalidated))
 	}
 }
+
+// A 304 stored by an older version (or another writer) of a persistent cache
+// isn't a full response and must never be served.
+func TestStoredNotModifiedIsNotServed(t *testing.T) {
+	resetTest()
+	c := NewMemoryCache()
+	c.Set("http://somewhere.com/", []byte("HTTP/1.1 304 Not Modified\r\n"+
+		"Date: "+time.Now().UTC().Format(http.TimeFormat)+"\r\n"+
+		"Cache-Control: max-age=3600\r\n\r\n"))
+	tp := NewTransport(c)
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return textResponse(http.StatusOK, http.Header{"Cache-Control": {"max-age=3600"}}, "body"), nil
+	})
+
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	resp, err := tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200 from the origin", resp.StatusCode)
+	}
+}
+
+type countingCache struct {
+	*MemoryCache
+	deletes int
+}
+
+func (c *countingCache) Delete(key string) {
+	c.deletes++
+	c.MemoryCache.Delete(key)
+}
+
+// A 304 passed through for the caller's own validators says nothing about the
+// stored entry: it must stay, and no cache write or delete may happen.
+func TestNotModifiedPassThroughKeepsEntry(t *testing.T) {
+	resetTest()
+	calls := 0
+	c := &countingCache{MemoryCache: NewMemoryCache()}
+	tp := NewTransport(c)
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Header.Get("If-None-Match") == `"X"` {
+			return textResponse(http.StatusNotModified, http.Header{}, ""), nil
+		}
+		return textResponse(http.StatusOK, http.Header{
+			"Date":          {time.Now().Format(time.RFC1123)},
+			"Cache-Control": {"max-age=3600"},
+			"Etag":          {`"Y"`},
+		}, "cached body"), nil
+	})
+
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	resp, err := tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	r, _ = http.NewRequest("GET", "http://somewhere.com/", nil)
+	r.Header.Set("Cache-Control", "no-cache")
+	r.Header.Set("If-None-Match", `"X"`)
+	resp, err = tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("got %d, want 304 passed through", resp.StatusCode)
+	}
+	if c.deletes != 0 {
+		t.Fatalf("got %d cache deletes, want 0", c.deletes)
+	}
+
+	calls = 0
+	r, _ = http.NewRequest("GET", "http://somewhere.com/", nil)
+	resp, err = tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || resp.Header.Get(XFromCache) != "1" {
+		t.Fatalf("entry was evicted: %d network calls, X-From-Cache=%q", calls, resp.Header.Get(XFromCache))
+	}
+}

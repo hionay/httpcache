@@ -159,9 +159,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		t.Cache.Delete(req.URL.String())
 		t.Cache.Delete(http.MethodHead + " " + req.URL.String())
 	}
-	// A cached entry for another variant, or a cached server error, must never
-	// be served, not even via revalidation or stale-if-error.
-	if cachedResp != nil && err == nil && (!varyMatches(cachedResp, req) || cachedResp.StatusCode >= http.StatusInternalServerError) {
+	// A cached entry for another variant, a cached server error, or a 304
+	// stored by an older version must never be served, not even via
+	// revalidation or stale-if-error.
+	if cachedResp != nil && err == nil && (!varyMatches(cachedResp, req) ||
+		cachedResp.StatusCode >= http.StatusInternalServerError || cachedResp.StatusCode == http.StatusNotModified) {
 		_ = drainBody(cachedResp.Body)
 		cachedResp = nil
 	}
@@ -235,7 +237,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 			return cachedResp, nil
 		} else {
-			if err != nil || resp.StatusCode != http.StatusOK {
+			if err != nil || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotModified) {
 				t.Cache.Delete(cacheKey)
 			}
 			if err != nil {
@@ -254,9 +256,12 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		}
 	}
 
-	// A 304 that reaches here answers the caller's own conditional request;
-	// it isn't a full response and must not be stored.
-	if cacheable && resp.StatusCode != http.StatusNotModified && canStore(reqCacheControl, parseCacheControl(resp.Header)) {
+	// A 304 that reaches here answers the caller's own validators: it isn't a
+	// full response to store, and says nothing about the stored entry.
+	if resp.StatusCode == http.StatusNotModified {
+		return resp, nil
+	}
+	if cacheable && canStore(reqCacheControl, parseCacheControl(resp.Header)) {
 		for _, varyKey := range headerAllCommaSepValues(resp.Header, "vary") {
 			varyKey = http.CanonicalHeaderKey(varyKey)
 			fakeHeader := "X-Varied-" + varyKey
