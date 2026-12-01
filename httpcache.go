@@ -152,9 +152,10 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	var cachedResp *http.Response
 	if cacheable {
 		cachedResp, err = CachedResponse(t.Cache, req)
-	} else {
-		// Invalidate stored responses for the target URI (RFC 9111 section
-		// 4.4); only GET and HEAD responses are ever stored.
+	} else if m := req.Method; m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions && m != http.MethodTrace {
+		// An unsafe method invalidates stored responses for the target URI
+		// (RFC 9111 section 4.4); only GET and HEAD responses are ever stored.
+		// Done up front, whatever the outcome: a spurious miss beats stale data.
 		t.Cache.Delete(req.URL.String())
 		t.Cache.Delete(http.MethodHead + " " + req.URL.String())
 	}
@@ -180,9 +181,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			return cachedResp, nil
 		}
 
+		// A 304 is answered with the cached body, which is only right when the
+		// 304 answers the cache's own validators, not ones the caller set.
+		validating := false
 		if freshness == stale {
-			// Validate the cached copy. Its validators replace any the caller
-			// set, because a 304 is answered with the cached body.
+			// Validate the cached copy; its validators replace the caller's.
 			var req2 *http.Request
 			if etag := cachedResp.Header.Get("etag"); etag != "" {
 				req2 = cloneRequest(req)
@@ -196,6 +199,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			}
 			if req2 != nil {
 				req = req2
+				validating = true
 			}
 		}
 
@@ -207,7 +211,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		}
 
 		resp, err = transport.RoundTrip(req)
-		if err == nil && resp.StatusCode == http.StatusNotModified {
+		if err == nil && resp.StatusCode == http.StatusNotModified && validating {
 			// Replace the 304 response with the one from cache, but update with some new headers
 			endToEndHeaders := getEndToEndHeaders(resp.Header)
 			for _, header := range endToEndHeaders {

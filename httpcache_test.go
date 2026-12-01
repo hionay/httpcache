@@ -2144,6 +2144,8 @@ func TestUnsafeMethodInvalidates(t *testing.T) {
 	do("GET")
 	do("HEAD")
 	calls = 0
+	do("OPTIONS") // safe method: must not invalidate
+	calls = 0
 	do("GET")
 	do("HEAD")
 	if calls != 0 {
@@ -2155,5 +2157,82 @@ func TestUnsafeMethodInvalidates(t *testing.T) {
 	do("HEAD")
 	if calls != 2 {
 		t.Fatalf("got %d network calls after POST, want 2 (GET and HEAD invalidated)", calls)
+	}
+}
+
+// A cached server error must never be served, not even via stale-if-error.
+func TestStaleIfErrorDoesNotServeCachedServerError(t *testing.T) {
+	resetTest()
+	fail := false
+	tp := NewMemoryCacheTransport()
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if fail {
+			return nil, errors.New("some error")
+		}
+		return textResponse(http.StatusServiceUnavailable, http.Header{
+			"Date":          {time.Now().Format(time.RFC1123)},
+			"Cache-Control": {"no-cache, stale-if-error"},
+		}, "unavailable"), nil
+	})
+
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	resp, err := tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	fail = true
+	resp, err = tp.RoundTrip(r)
+	if err == nil {
+		t.Fatalf("got cached %d response, want transport error", resp.StatusCode)
+	}
+}
+
+// A 304 answering the caller's own validators (not the cache's) must be passed
+// through: the cached body isn't the representation those validators matched.
+func TestNotModifiedForCallerValidatorsPassesThrough(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		respHeader   http.Header
+		cacheControl string
+	}{
+		{"stale entry without validators", http.Header{}, ""},
+		{"no-cache request", http.Header{"Etag": {`"Y"`}}, "no-cache"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTest()
+			tp := NewMemoryCacheTransport()
+			tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Header.Get("If-None-Match") == `"X"` {
+					return textResponse(http.StatusNotModified, http.Header{}, ""), nil
+				}
+				h := tc.respHeader.Clone()
+				h.Set("Date", time.Now().Format(time.RFC1123))
+				return textResponse(http.StatusOK, h, "cached body"), nil
+			})
+
+			r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+			resp, err := tp.RoundTrip(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.ReadAll(resp.Body)
+			resp.Body.Close()
+
+			r, _ = http.NewRequest("GET", "http://somewhere.com/", nil)
+			r.Header.Set("If-None-Match", `"X"`)
+			if tc.cacheControl != "" {
+				r.Header.Set("Cache-Control", tc.cacheControl)
+			}
+			resp, err = tp.RoundTrip(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusNotModified {
+				t.Fatalf("got %d, want the 304 for the caller's validators", resp.StatusCode)
+			}
+		})
 	}
 }
