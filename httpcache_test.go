@@ -2236,3 +2236,38 @@ func TestNotModifiedForCallerValidatorsPassesThrough(t *testing.T) {
 		})
 	}
 }
+
+// When revalidating, the caller's validators must all be replaced, not just
+// the ones the cached entry has: a leftover If-None-Match takes precedence
+// over the cache's If-Modified-Since (RFC 9110 section 13.2.2).
+func TestRevalidationDropsCallerValidators(t *testing.T) {
+	resetTest()
+	tp := NewMemoryCacheTransport()
+	tp.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("If-None-Match") == `"X"` {
+			return textResponse(http.StatusNotModified, http.Header{}, ""), nil
+		}
+		return textResponse(http.StatusOK, http.Header{
+			"Date":          {time.Now().Format(time.RFC1123)},
+			"Last-Modified": {"Fri, 14 Dec 2010 01:01:50 GMT"},
+		}, "new body"), nil
+	})
+
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	resp, err := tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	r, _ = http.NewRequest("GET", "http://somewhere.com/", nil)
+	r.Header.Set("If-None-Match", `"X"`)
+	resp, err = tp.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(XRevalidated) != "" {
+		t.Fatalf("got %d (X-Revalidated=%q), want a fresh 200 from the origin", resp.StatusCode, resp.Header.Get(XRevalidated))
+	}
+}

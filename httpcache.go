@@ -185,20 +185,20 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		// 304 answers the cache's own validators, not ones the caller set.
 		validating := false
 		if freshness == stale {
-			// Validate the cached copy; its validators replace the caller's.
-			var req2 *http.Request
-			if etag := cachedResp.Header.Get("etag"); etag != "" {
-				req2 = cloneRequest(req)
-				req2.Header.Set("if-none-match", etag)
-			}
-			if lastModified := cachedResp.Header.Get("last-modified"); lastModified != "" {
-				if req2 == nil {
-					req2 = cloneRequest(req)
+			// Validate the cached copy; its validators replace all of the
+			// caller's, since a leftover If-None-Match would take precedence.
+			etag := cachedResp.Header.Get("etag")
+			lastModified := cachedResp.Header.Get("last-modified")
+			if etag != "" || lastModified != "" {
+				req = cloneRequest(req)
+				req.Header.Del("if-none-match")
+				req.Header.Del("if-modified-since")
+				if etag != "" {
+					req.Header.Set("if-none-match", etag)
 				}
-				req2.Header.Set("if-modified-since", lastModified)
-			}
-			if req2 != nil {
-				req = req2
+				if lastModified != "" {
+					req.Header.Set("if-modified-since", lastModified)
+				}
 				validating = true
 			}
 		}
